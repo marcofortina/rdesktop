@@ -2366,8 +2366,7 @@ scard_device_control(RD_NTHANDLE handle, uint32 request, STREAM in, STREAM out, 
 {
 	UNUSED(handle);
 	SERVER_DWORD Result = 0x00000000;
-	size_t psize, pend, pStatusCode;
-	SERVER_DWORD addToEnd = 0;
+	size_t lengthOffset, objectOffset, end;
 
 	/* Processing request */
 
@@ -2376,11 +2375,11 @@ scard_device_control(RD_NTHANDLE handle, uint32 request, STREAM in, STREAM out, 
 	/* Set CommonTypeHeader (MS-RPCE 2.2.6.1) */
 	out_uint32_le(out, 0x00081001);	/* Header lines */
 	out_uint32_le(out, 0xCCCCCCCC);
-	psize = s_tell(out);
+	lengthOffset = s_tell(out);
 	/* Set PrivateTypeHeader (MS-RPCE 2.2.6.2) */
-	out_uint32_le(out, 0x00000000);	/* Size of data portion */
+	out_uint32_le(out, 0x00000000);	/* ObjectBufferLength */
 	out_uint32_le(out, 0x00000000);	/* Zero bytes (may be useful) */
-	pStatusCode = s_tell(out);
+	objectOffset = s_tell(out);
 	out_uint32_le(out, 0x00000000);	/* Status Code */
 
 	switch (request)
@@ -2513,29 +2512,16 @@ scard_device_control(RD_NTHANDLE handle, uint32 request, STREAM in, STREAM out, 
 			}
 	}
 
-#if 0
-	out_uint32_le(out, 0x00000000);
-#endif
+	/* ObjectBufferLength includes the result and any trailing NDR padding. */
+	outForceAlignment(out, 8);
 	s_mark_end(out);
+	end = s_tell(out);
 
-	/* Setting modified variables */
-	pend = s_tell(out);
-	/* setting data size */
-	s_seek(out, psize);
-	out_uint32_le(out, pend - psize - 16);
-	/* setting status code */
-	s_seek(out, pStatusCode);
+	s_seek(out, lengthOffset);
+	out_uint32_le(out, end - objectOffset);
+	s_seek(out, objectOffset);
 	out_uint32_le(out, Result);
-	/* finish */
-	s_seek(out, pend);
-
-	/* TODO: Check MS-RPCE 2.2.6.2 for alignment requirements (IIRC length must be integral multiple of 8) */
-	addToEnd = (pend - pStatusCode) % 16;
-	if (addToEnd < 16 && addToEnd > 0)
-	{
-		out_uint8s(out, addToEnd);
-		s_mark_end(out);
-	}
+	s_seek(out, end);
 
 	if (Result == SCARD_E_INSUFFICIENT_BUFFER) return RD_STATUS_BUFFER_TOO_SMALL;
 
