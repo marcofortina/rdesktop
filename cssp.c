@@ -1089,29 +1089,29 @@ cssp_connect_gss(char *server, char *user, char *domain, char *password, STREAM 
 			token = s_alloc(output_tok.length);
 			out_uint8a(token, output_tok.value, output_tok.length);
 			s_mark_end(token);
-
-			if ((major_status & GSS_S_CONTINUE_NEEDED) == 0)
-			{
-				plain_pubkey = cssp_build_pubkey_binding(pubkey, client_nonce, True);
-				blob = cssp_gss_wrap(gss_ctx, plain_pubkey);
-				s_free(plain_pubkey);
-				if (blob == NULL)
-					goto bail_out;
-				ret = cssp_send_tsrequest(token, NULL, blob, client_nonce);
-				s_free(blob);
-			}
-			else
-			{
-				ret = cssp_send_tsrequest(token, NULL, NULL, NULL);
-			}
-
-			s_free(token);
-			token = NULL;
 			(void) gss_release_buffer(&minor_status, &output_tok);
+		}
 
+		if ((major_status & GSS_S_CONTINUE_NEEDED) == 0)
+		{
+			/* Kerberos can complete without producing another client token. */
+			plain_pubkey = cssp_build_pubkey_binding(pubkey, client_nonce, True);
+			blob = cssp_gss_wrap(gss_ctx, plain_pubkey);
+			s_free(plain_pubkey);
+			if (blob == NULL)
+				goto bail_out;
+			ret = cssp_send_tsrequest(token, NULL, blob, client_nonce);
+			s_free(blob);
 			if (!ret)
 				goto bail_out;
 		}
+		else if (token && !cssp_send_tsrequest(token, NULL, NULL, NULL))
+		{
+			goto bail_out;
+		}
+
+		s_free(token);
+		token = NULL;
 
 		if (major_status & GSS_S_CONTINUE_NEEDED)
 		{
