@@ -641,48 +641,43 @@ outForceAlignment(STREAM out, unsigned int seed)
 		out_uint8s(out, add);
 }
 
-static unsigned int
-inString(PMEM_HANDLE * handle, STREAM in, char **destination, SERVER_DWORD dataLength, RD_BOOL wide)
+static void
+inReaderName(PMEM_HANDLE * handle, STREAM in, char **destination, RD_BOOL wide)
 {
 	PMEM_HANDLE lcHandle = NULL;
+	SERVER_DWORD chars;
+	unsigned int charSize = wide ? 2 : 1;
+	unsigned int dataLength;
 	char *buffer;
 	char *reader;
-	unsigned int chars;
 	unsigned int i;
 
-	buffer = SC_xmalloc(&lcHandle, dataLength + 2);
-	if (!buffer)
-	{
-		*destination = NULL;
-		return 0;
-	}
-	memset(buffer, 0, dataLength + 2);
+	/* The NDR string header gives the actual count in character units. */
+	in_uint8s(in, 0x08);
+	in_uint32_le(in, chars);
+	if (chars > (INT_MAX - sizeof(MEM_HANDLE) - 1) / charSize ||
+	    chars > s_remaining(in) / charSize)
+		rdp_protocol_error("invalid smart card reader name length", in);
+	dataLength = chars * charSize;
 
-	/* dataLength is the on-wire byte count. Do not double it for wide strings. */
+	*destination = NULL;
+	buffer = SC_xmalloc(&lcHandle, dataLength + 1);
+	if (!buffer)
+		return;
+
 	in_uint8a(in, buffer, dataLength);
+	inRepos(in, dataLength);
 
 	if (wide)
 	{
-		chars = dataLength / 2;
-		if (dataLength % 2)
-		{
-			logger(SmartCard, Warning,
-			       "inString(), ignoring odd trailing byte in wide reader name length %u",
-			       (unsigned) dataLength);
-		}
-
 		for (i = 0; i < chars; i++)
 		{
 			uint8 lo = (uint8) buffer[2 * i];
 			uint8 hi = (uint8) buffer[2 * i + 1];
 			buffer[i] = hi ? '?' : (char) lo;
 		}
-		buffer[chars] = '\0';
 	}
-	else
-	{
-		buffer[dataLength] = '\0';
-	}
+	buffer[chars] = '\0';
 
 	reader = getName(buffer);
 	*destination = SC_xmalloc(handle, strlen(reader) + 1);
@@ -690,7 +685,6 @@ inString(PMEM_HANDLE * handle, STREAM in, char **destination, SERVER_DWORD dataL
 		strcpy(*destination, reader);
 
 	SC_xfreeallmemory(&lcHandle);
-	return dataLength;
 }
 
 static unsigned int
@@ -725,15 +719,6 @@ outString(STREAM out, char *source, RD_BOOL wide)
 
 	SC_xfreeallmemory(&lcHandle);
 	return Result;
-}
-
-static void
-inReaderName(PMEM_HANDLE * handle, STREAM in, char **destination, RD_BOOL wide)
-{
-	SERVER_DWORD dataLength;
-	in_uint8s(in, 0x08);
-	in_uint32_le(in, dataLength);
-	inRepos(in, inString(handle, in, destination, dataLength, wide));
 }
 
 static void
@@ -1000,6 +985,8 @@ TS_SCardConnect(STREAM in, STREAM out, RD_BOOL wide)
 	in_uint32_le(in, dwShareMode);
 	in_uint32_le(in, dwPreferredProtocol);
 	inReaderName(&lcHandle, in, &szReader, wide);
+	if (!szReader)
+		return SC_returnNoMemoryError(&lcHandle, in, out);
 	in_uint8s(in, 0x04);
 	in_uint32_le(in, hContext);
 
@@ -1303,13 +1290,9 @@ TS_SCardGetStatusChange(STREAM in, STREAM out, RD_BOOL wide)
 		{
 			if (cur->szReader != NULL)
 			{
-				SERVER_DWORD dataLength;
-
-				in_uint8s(in, 0x08);
-				in_uint32_le(in, dataLength);
-				inRepos(in,
-					inString(&lcHandle, in, (char **) &(cur->szReader),
-						 dataLength, wide));
+				inReaderName(&lcHandle, in, (char **) &cur->szReader, wide);
+				if (!cur->szReader)
+					return SC_returnNoMemoryError(&lcHandle, in, out);
 
 #if !WITH_PNP_NOTIFICATIONS
 				if (strcmp(cur->szReader, "\\\\?PnP?\\Notification") == 0)
@@ -1465,6 +1448,8 @@ TS_SCardLocateCardsByATR(STREAM in, STREAM out, RD_BOOL wide)
 		rsCur->cbAtr = swap32(rsCur->cbAtr);
 
 		inReaderName(&lcHandle, in, (char **) &rsCur->szReader, wide);
+		if (!rsCur->szReader)
+			return SC_returnNoMemoryError(&lcHandle, in, out);
 
 		logger(SmartCard, Debug,
 		       "TS_SCardLocateCardsByATR(), reader='%s', user=%p, state=0x%08x, event=0x%08x",
@@ -2381,8 +2366,7 @@ scard_device_control(RD_NTHANDLE handle, uint32 request, STREAM in, STREAM out, 
 {
 	UNUSED(handle);
 	SERVER_DWORD Result = 0x00000000;
-	size_t psize, pend, pStatusCode;
-	SERVER_DWORD addToEnd = 0;
+	size_t lengthOffset, objectOffset, end;
 
 	/* Processing request */
 
@@ -2391,11 +2375,11 @@ scard_device_control(RD_NTHANDLE handle, uint32 request, STREAM in, STREAM out, 
 	/* Set CommonTypeHeader (MS-RPCE 2.2.6.1) */
 	out_uint32_le(out, 0x00081001);	/* Header lines */
 	out_uint32_le(out, 0xCCCCCCCC);
-	psize = s_tell(out);
+	lengthOffset = s_tell(out);
 	/* Set PrivateTypeHeader (MS-RPCE 2.2.6.2) */
-	out_uint32_le(out, 0x00000000);	/* Size of data portion */
+	out_uint32_le(out, 0x00000000);	/* ObjectBufferLength */
 	out_uint32_le(out, 0x00000000);	/* Zero bytes (may be useful) */
-	pStatusCode = s_tell(out);
+	objectOffset = s_tell(out);
 	out_uint32_le(out, 0x00000000);	/* Status Code */
 
 	switch (request)
@@ -2528,29 +2512,16 @@ scard_device_control(RD_NTHANDLE handle, uint32 request, STREAM in, STREAM out, 
 			}
 	}
 
-#if 0
-	out_uint32_le(out, 0x00000000);
-#endif
+	/* ObjectBufferLength includes the result and any trailing NDR padding. */
+	outForceAlignment(out, 8);
 	s_mark_end(out);
+	end = s_tell(out);
 
-	/* Setting modified variables */
-	pend = s_tell(out);
-	/* setting data size */
-	s_seek(out, psize);
-	out_uint32_le(out, pend - psize - 16);
-	/* setting status code */
-	s_seek(out, pStatusCode);
+	s_seek(out, lengthOffset);
+	out_uint32_le(out, end - objectOffset);
+	s_seek(out, objectOffset);
 	out_uint32_le(out, Result);
-	/* finish */
-	s_seek(out, pend);
-
-	/* TODO: Check MS-RPCE 2.2.6.2 for alignment requirements (IIRC length must be integral multiple of 8) */
-	addToEnd = (pend - pStatusCode) % 16;
-	if (addToEnd < 16 && addToEnd > 0)
-	{
-		out_uint8s(out, addToEnd);
-		s_mark_end(out);
-	}
+	s_seek(out, end);
 
 	if (Result == SCARD_E_INSUFFICIENT_BUFFER) return RD_STATUS_BUFFER_TOO_SMALL;
 
